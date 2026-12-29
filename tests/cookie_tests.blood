@@ -503,3 +503,47 @@ test "setters and unsetters" {
     assert b.finish().to_string() == "a=b; Secure; Path=/"
     assert cookie.Cookie.build_from(c).build().name() == "baz"
 }
+
+test "same site parse and ascii-only comparisons" {
+    assert cookie.SameSite.parse("strict") == .Some(.Strict)
+    assert cookie.SameSite.parse("Lax") == .Some(.Lax)
+    assert cookie.SameSite.parse("NONE") == .Some(.None)
+    assert cookie.SameSite.parse("sometimes") is .None
+    assert cookie.SameSite.parse("") is .None
+    // Path/Domain equality folds ASCII only, like Rust: Ä != ä.
+    let a = cookie.Cookie.build("n", "v").domain("Ä.example").build()
+    let b = cookie.Cookie.build("n", "v").domain("ä.example").build()
+    assert !a.eq(b)
+    let c = cookie.Cookie.build("n", "v").domain("EXAMPLE.com").build()
+    let d = cookie.Cookie.build("n", "v").domain("example.COM").build()
+    assert c.eq(d)
+}
+
+test "jar insertion order contains and encoded header" {
+    let jar = cookie.CookieJar.new()
+    jar.add_original(cookie.Cookie.new("session", "fake-token"))
+    jar.add(cookie.Cookie.new("theme", "dark"))
+    // Originals keep their place; new delta cookies come after.
+    assert jar.header_value() == "session=fake-token; theme=dark"
+    jar.add(cookie.Cookie.new("session", "fake-token-2"))
+    assert jar.header_value() == "session=fake-token-2; theme=dark"
+    assert jar.contains("theme")
+    assert !jar.contains("missing")
+    jar.remove_named("theme", 1700000000)
+    assert !jar.contains("theme")
+    let parsed = cookie.parse_header_encoded("a=hello%20world; =bad; b=2")
+    assert parsed.len() == 2
+    assert parsed[0].value() == "hello world"
+}
+
+test "expires year padding and error messages" {
+    // 0999-01-01 00:00:00 UTC is a Tuesday.
+    assert cookie.format_expires(-30641760000) == "Tue, 01 Jan 0999 00:00:00 GMT"
+    assert cookie.parse_expires("Tue, 01 Jan 0999 00:00:00 GMT") == .Some(-30641760000)
+    let e = cookie.SecureError.BadNonceLength { len: 3 }
+    assert e.display() == "private cookie nonce must be 12 bytes, got 3"
+    assert cookie.SecureError.EncryptionFailed.display()
+        == "private cookie encryption failed"
+    let k = cookie.KeyError.TooShort { len: 10 }
+    assert k.display().contains("derive_from needs >= 32")
+}

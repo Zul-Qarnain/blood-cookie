@@ -3,7 +3,7 @@
 [![CI](https://github.com/Zul-Qarnain/blood-cookie/actions/workflows/ci.yml/badge.svg)](https://github.com/Zul-Qarnain/blood-cookie/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-red.svg)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-23%20offline-brightgreen.svg)](#develop)
+[![Tests](https://img.shields.io/badge/tests-26%20offline-brightgreen.svg)](#develop)
 
 **HTTP cookie parsing, building and cookie-jar management for
 [Blood](https://github.com/anomalyco/blood)** — ported from the
@@ -24,7 +24,7 @@ this package adds.
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-cookie@v0.1.0 --name cookie
+blood pkg add github:Zul-Qarnain/blood-cookie@v0.1.1 --name cookie
 blood pkg lock
 ```
 
@@ -53,7 +53,7 @@ let jar = cookie.CookieJar.new()
 jar.add_original(cookie.Cookie.new("session", "fake-token"))
 jar.add(cookie.Cookie.new("theme", "dark"))
 jar.delta()                  // cookies to send as Set-Cookie
-jar.header_value()           // "theme=dark; session=fake-token"
+jar.header_value()           // "session=fake-token; theme=dark"
 
 let received = cookie.parse_header("a=1; b=2; lang=bn")
 ```
@@ -69,11 +69,11 @@ blood run cookie.examples.session_cookie.main
 | Area | Surface |
 |------|---------|
 | Build | `Cookie.new`, `Cookie.named`, `Cookie.build(name, value)` builder (`.path/.domain/.secure/.http_only/.same_site/.partitioned/.max_age/.expires/.session/.permanent(now)/.removal(now)/.build`), `Cookie.build_from` |
-| Parse | `Cookie.parse`, `Cookie.parse_encoded`, `split_parse`, `split_parse_encoded`, `parse_header` |
+| Parse | `Cookie.parse`, `Cookie.parse_encoded`, `split_parse`, `split_parse_encoded`, `parse_header`, `parse_header_encoded` |
 | Access | `name`, `value`, `value_trimmed`, `name_value`, `http_only`, `secure`, `same_site`, `partitioned`, `max_age`, `path`, `domain`, `expires`, `expires_datetime`, setters/unsetters, `make_permanent(now)`, `make_removal(now)`, `eq` |
 | Serialize | `to_string` (Set-Cookie), `stripped`, `encoded`, `stripped_encoded`, `percent_encode`, `percent_decode` |
 | Dates | `format_expires(unix)`, `parse_expires(str)` (IMF-fixdate, RFC 850, asctime, dashed) |
-| Jar | `CookieJar.new/get/add/add_original/remove/remove_named/force_remove/reset_delta/delta/iter/len/is_empty/header_value` |
+| Jar | `CookieJar.new/get/contains/add/add_original/remove/remove_named/force_remove/reset_delta/delta/iter/len/is_empty/header_value` |
 | Prefix | `add_prefixed/add_original_prefixed/get_prefixed/remove_prefixed` with `.Host` / `.Secure` |
 | Signed | `Key.from_bytes`, `Key.derive_from`, `sign_cookie`, `verify_cookie`, `add_signed`, `add_original_signed`, `get_signed`, `remove_signed` |
 | Private | `encrypt_cookie(key, cookie, nonce)`, `decrypt_cookie`, `add_private_with_nonce`, `add_original_private_with_nonce`, `get_private`, `remove_private` |
@@ -118,7 +118,8 @@ Semantics match Rust, including the sharp edges:
   the short form.
 - **Jar order is insertion order.** Rust iterates a hash set,
   so its `delta()`/`iter()` order is unspecified; ours is
-  deterministic.
+  deterministic: originals in received order (delta
+  replacements in place), then newly added cookies.
 - **No borrowed sub-jar views.** Rust's `jar.signed(&key)`
   view becomes `jar.add_signed(key, cookie)` /
   `jar.get_signed(key, name)` operations on the jar, same for
@@ -149,16 +150,15 @@ blood test
 blood run cookie.examples.session_cookie.main
 ```
 
-23 offline tests: Rust vectors plus Bangla, jar delta,
+26 offline tests: Rust vectors plus Bangla, jar delta,
 prefix, signed/private and edge cases. `blood-lint.json`
 allows `unwired_export` because this is a library API surface.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please **star the
-repository first** — starring is how this small project gets
-discovered, and a star-gate check blocks merging until you have.
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md). A star is appreciated if
+this package helped you, but it is never required.
 
 ## License
 

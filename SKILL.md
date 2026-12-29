@@ -13,7 +13,7 @@ interoperate with Rust.
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-cookie@v0.1.0 --name cookie
+blood pkg add github:Zul-Qarnain/blood-cookie@v0.1.1 --name cookie
 blood pkg lock
 ```
 
@@ -32,6 +32,7 @@ c.encoded()     // percent-encoded name/value + attributes
 let p = cookie.Cookie.parse("theme=dark; Path=/; SameSite=Lax")?
 let e = cookie.Cookie.parse_encoded("a=hello%20world")?
 let all = cookie.parse_header("a=1; b=2")        // Vec<Cookie>
+let enc = cookie.parse_header_encoded("a=hello%20world")
 let raw = cookie.split_parse("a=1; =bad; b=2")   // Vec<Result<..>>
 
 let jar = cookie.CookieJar.new()
@@ -39,6 +40,7 @@ jar.add_original(cookie.Cookie.new("session", "fake"))
 jar.add(cookie.Cookie.new("theme", "dark"))
 jar.delta()          // send these as Set-Cookie headers
 jar.get("theme")     // Option<Cookie>
+jar.contains("theme") // bool
 jar.remove_named("session", now_unix)
 jar.header_value()   // Cookie request header value
 

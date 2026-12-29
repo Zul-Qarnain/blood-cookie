@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.1 — 2026-12-29
+
+### Added
+
+- `SameSite.parse(text)` (case-insensitive, `.None` on invalid),
+  `parse_header_encoded`, and `CookieJar.contains(name)`.
+- `SecureError.EncryptionFailed` for AEAD seal failures that are
+  not nonce-length problems (previously misreported as
+  `BadNonceLength`).
+- Tests for the above plus ASCII-only comparisons, jar order
+  and Expires year padding (26 tests total).
+
+### Fixed
+
+- CI was red: `blood pkg fetch` failed because no
+  `package.lock` was committed. The (empty-dependency)
+  lockfile is now in the repo.
+- README/CONTRIBUTING claimed a star-gate merge check that
+  does not exist. Removed; starring is appreciated, never
+  required.
+- Case-insensitive comparisons (Path/Domain equality, cookie
+  prefix detection, attribute names) now fold ASCII only,
+  exactly like Rust `eq_ignore_ascii_case`; previously Unicode
+  lowercasing folded e.g. `Ä`/`ä`, which upstream treats as
+  different.
+- `CookieJar.iter()`/`header_value()` now follow true
+  insertion order (originals in received order with delta
+  replacements in place, then new cookies) as documented;
+  previously delta cookies were emitted before originals.
+- `format_expires` zero-pads years below 1000 to four digits
+  (`0999`), as IMF-fixdate requires.
+- `KeyError` message no longer claims `>= 64` bytes for
+  `derive_from`, which needs `>= 32`.
+
 ## 0.1.0 — 2026-12-29
 
 First release. Swap-in #10 of the Rust to Blood pilot series

@@ -60,6 +60,16 @@ pub fn SameSite.display(s: SameSite) -> str {
     }
 }
 
+/// Parse a `SameSite` value case-insensitively, like the
+/// parser does: `"strict"`, `"Lax"` and `"NONE"` all parse;
+/// anything else is `.None`.
+pub fn SameSite.parse(text: str) -> Option<SameSite> {
+    if eq_ignore_ascii_case(text, "strict") { .Some(.Strict) }
+    else if eq_ignore_ascii_case(text, "lax") { .Some(.Lax) }
+    else if eq_ignore_ascii_case(text, "none") { .Some(.None) }
+    else { .None }
+}
+
 /// A cookie's expiration: a date-time (Unix seconds, UTC) or
 /// session-only, mirroring Rust `Expiration`.
 @derive(Copy, std.Eq, std.Show)
@@ -121,16 +131,17 @@ pub enum KeyError {
 
 pub fn KeyError.display(e: KeyError) -> str {
     match e {
-        .TooShort { len } => "key material is too short: expected >= 64 bytes, got $len bytes",
+        .TooShort { len } => "key material is too short: got $len bytes (from_bytes needs >= 64, derive_from needs >= 32)",
     }
 }
 
 /// Cookie name prefixes from RFC 6265bis and the layered-cookies
 /// draft, used by the parser's prefix-protection rules.
 fn has_cookie_prefix(name: str) -> bool {
-    let lower = std.text.lower(name)
-    lower.starts_with("__host-") || lower.starts_with("__secure-")
-        || lower.starts_with("__http-") || lower.starts_with("__host-http-")
+    starts_with_ignore_ascii_case(name, "__host-")
+        || starts_with_ignore_ascii_case(name, "__secure-")
+        || starts_with_ignore_ascii_case(name, "__http-")
+        || starts_with_ignore_ascii_case(name, "__host-http-")
 }
 
 fn is_ascii_control_byte(b: u8) -> bool {
@@ -193,8 +204,37 @@ fn trim_ws(s: str) -> str {
     trim_ws_end(trim_ws_start(s))
 }
 
+/// ASCII-only case-insensitive equality, like Rust
+/// `eq_ignore_ascii_case`: non-ASCII letters do NOT fold, so
+/// `"Ä"` and `"ä"` are different here exactly as upstream.
 fn eq_ignore_ascii_case(a: str, b: str) -> bool {
-    std.text.lower(a) == std.text.lower(b)
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let yl = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            std.text.push_char(mut out, std.text.Char((b + 32).to_u32()))
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len()
+        && eq_ignore_ascii_case(s[0..prefix.len()].clone(), prefix)
 }
 
 /// An HTTP cookie: name, value and attributes. Construct with
@@ -417,6 +457,14 @@ fn pad2(n: i64) -> str {
     if n < 10 { "0$n" } else { "$n" }
 }
 
+/// IMF-fixdate years are four digits: year 999 renders `0999`.
+fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
 /// Render Unix seconds as an IMF-fixdate, the format Rust
 /// writes for `Expires`: `Wed, 21 Oct 2015 07:28:00 GMT`.
 pub fn format_expires(unix: i64) -> str {
@@ -430,7 +478,7 @@ pub fn format_expires(unix: i64) -> str {
     let hh = pad2(secs / 3600)
     let mm = pad2((secs % 3600) / 60)
     let ss = pad2(secs % 60)
-    "$weekday, ${pad2(day)} $mon $year $hh:$mm:$ss GMT"
+    "$weekday, ${pad2(day)} $mon ${pad4(year)} $hh:$mm:$ss GMT"
 }
 
 fn parse_uint(s: str) -> Option<i64> {
@@ -850,7 +898,7 @@ fn parse_cookie(s: str, decode: bool) -> Cookie fails { ParseError } {
         let eq_at = try { attr.find("=")? } catch {
             std.NotFound { .. } => attr.len(),
         }
-        let key = std.text.lower(trim_ws(attr[0..eq_at].clone()))
+        let key = ascii_lower(trim_ws(attr[0..eq_at].clone()))
         let attr_value: Option<str> = if eq_at < attr.len() {
             Option.Some(trim_ws(attr[eq_at + 1..attr.len()].clone()))
         } else {
@@ -878,14 +926,10 @@ fn parse_cookie(s: str, decode: bool) -> Cookie fails { ParseError } {
             }
         } else if key == "samesite" {
             if attr_value is .Some(v) {
-                if eq_ignore_ascii_case(v, "strict") {
-                    cookie.same_site_ = .Some(.Strict)
-                } else if eq_ignore_ascii_case(v, "lax") {
-                    cookie.same_site_ = .Some(.Lax)
-                } else if eq_ignore_ascii_case(v, "none") {
-                    cookie.same_site_ = .Some(.None)
-                }
                 // Invalid SameSite values are ignored, like Rust.
+                if SameSite.parse(v) is .Some(ss) {
+                    cookie.same_site_ = .Some(ss)
+                }
             }
         } else if key == "expires" {
             if attr_value is .Some(v) {
@@ -951,6 +995,16 @@ pub fn split_parse_encoded(s: str) -> Vec<Result<Cookie, ParseError>> {
 pub fn parse_header(s: str) -> Vec<Cookie> {
     let out = Vec.new<Cookie>()
     for result in split_parse(s) {
+        if result is .Ok(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// `parse_header` with percent-decoding of names and values,
+/// skipping malformed pairs.
+pub fn parse_header_encoded(s: str) -> Vec<Cookie> {
+    let out = Vec.new<Cookie>()
+    for result in split_parse_encoded(s) {
         if result is .Ok(c) { out.push(c.clone()) }
     }
     out
@@ -1086,18 +1140,34 @@ pub fn CookieJar.delta(jar: CookieJar) -> Vec<Cookie> {
 /// All cookies currently in the jar (originals plus delta,
 /// removals excluded).
 pub fn CookieJar.iter(jar: CookieJar) -> Vec<Cookie> {
+    // True insertion order: originals in the order received
+    // (with delta replacements in place, removals dropped),
+    // then cookies first added through the delta.
     let out = Vec.new<Cookie>()
-    for d in jar.delta_ {
-        if !d.removed_ { out.push(d.cookie_.clone()) }
-    }
     for c in jar.original_ {
-        let shadowed = false
+        let replaced = false
         for d in jar.delta_ {
-            if d.cookie_.name_ == c.name_ { shadowed = true }
+            if d.cookie_.name_ == c.name_ {
+                replaced = true
+                if !d.removed_ { out.push(d.cookie_.clone()) }
+            }
         }
-        if !shadowed { out.push(c.clone()) }
+        if !replaced { out.push(c.clone()) }
+    }
+    for d in jar.delta_ {
+        if d.removed_ { continue }
+        let was_original = false
+        for c in jar.original_ {
+            if c.name_ == d.cookie_.name_ { was_original = true }
+        }
+        if !was_original { out.push(d.cookie_.clone()) }
     }
     out
+}
+
+/// Whether a cookie with this name is currently in the jar.
+pub fn CookieJar.contains(jar: CookieJar, name: str) -> bool {
+    jar.get(name) is .Some(_)
 }
 
 /// Number of cookies currently in the jar.
@@ -1308,12 +1378,15 @@ pub fn CookieJar.remove_signed(
 @derive(Copy, std.Eq, std.Show)
 pub enum SecureError {
     BadNonceLength { len: u64 },
+    /// The AEAD seal itself failed (e.g. value too long).
+    EncryptionFailed,
 }
 
 pub fn SecureError.display(e: SecureError) -> str {
     match e {
         .BadNonceLength { len } =>
             "private cookie nonce must be 12 bytes, got $len",
+        .EncryptionFailed => "private cookie encryption failed",
     }
 }
 
@@ -1333,7 +1406,7 @@ pub fn encrypt_cookie(
         std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
         | std.crypto.AeadError.InvalidNonceLength
         | std.crypto.AeadError.InputTooLong =>
-            fail .BadNonceLength { len: nonce.len() },
+            fail .EncryptionFailed,
     }
     let sealed = std.bytes.Bytes.new()
     let _ = try {
@@ -1343,7 +1416,7 @@ pub fn encrypt_cookie(
         std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
         | std.crypto.AeadError.InvalidNonceLength
         | std.crypto.AeadError.InputTooLong =>
-            fail .BadNonceLength { len: nonce.len() },
+            fail .EncryptionFailed,
     }
     let data = Vec.new<u8>()
     for b in nonce { data.push(b) }
