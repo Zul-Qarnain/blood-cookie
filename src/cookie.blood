@@ -1,0 +1,1415 @@
+namespace cookie
+
+// HTTP cookie parsing, building and cookie-jar management,
+// ported from the Rust `cookie` crate 0.18.4 (MIT OR Apache-2.0,
+// by Sergio Benitez; see NOTICE). Behaviour, attribute order,
+// error kinds and test vectors mirror the Rust crate; the
+// implementation is independent pure Blood (`caps: []`).
+//
+// Rust API mapping:
+//   Cookie::new / build / parse / parse_encoded / split_parse
+//     -> Cookie.new / Cookie.build / Cookie.parse /
+//        Cookie.parse_encoded / split_parse (Vec, not iterator)
+//   Cookie::to_string / stripped / encoded
+//     -> Cookie.to_string / stripped / encoded (plain `str`)
+//   CookieJar add/add_original/remove/force_remove/reset_delta/
+//     delta/iter -> same names; `delta()` and `iter()` return
+//     `Vec<Cookie>` in deterministic insertion order (Rust uses
+//     a hash set, so its order is unspecified)
+//   SignedJar / PrivateJar / Key -> signed and private jars
+//     below, wire-compatible with Rust (HMAC-SHA256 and
+//     AES-256-GCM, standard base64)
+//   PrefixedJar<Host/Secure> -> host_prefixed / secure_prefixed
+//     views over a jar, via the `Prefix` enum
+//
+// Deliberate divergences forced by `caps: []` (no clock, no
+// randomness):
+//   * `make_permanent(now_unix)`, `make_removal(now_unix)`,
+//     builder `permanent(now_unix)` / `removal(now_unix)` and
+//     jar `remove(cookie, now_unix)` take the current time as
+//     Unix seconds instead of reading a clock.
+//   * Private-jar encryption takes a caller-supplied 12-byte
+//     nonce (`add_with_nonce`); decryption is fully compatible.
+//     The caller must supply a fresh random nonce per cookie.
+//   * `Key.generate()` is not ported (needs randomness); use
+//     `Key.from_bytes` or `Key.derive_from` with key material
+//     from your own secret store.
+//   * Expiration datetimes are Unix seconds (`i64`), not a
+//     calendar type; `format_expires` renders the IMF-fixdate
+//     string and the parser accepts the same four date formats
+//     as Rust (IMF-fixdate, RFC 850, asctime, dashed).
+
+/// The `SameSite` cookie attribute, mirroring Rust `SameSite`.
+@derive(Copy, std.Eq, std.Show)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+pub fn SameSite.is_strict(s: SameSite) -> bool { s == .Strict }
+pub fn SameSite.is_lax(s: SameSite) -> bool { s == .Lax }
+pub fn SameSite.is_none(s: SameSite) -> bool { s == .None }
+
+/// `"Strict"`, `"Lax"` or `"None"`, as written in `Set-Cookie`.
+pub fn SameSite.display(s: SameSite) -> str {
+    match s {
+        .Strict => "Strict",
+        .Lax => "Lax",
+        .None => "None",
+    }
+}
+
+/// A cookie's expiration: a date-time (Unix seconds, UTC) or
+/// session-only, mirroring Rust `Expiration`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Expiration {
+    DateTime(i64),
+    Session,
+}
+
+pub fn Expiration.is_datetime(e: Expiration) -> bool {
+    e is .DateTime(_)
+}
+
+pub fn Expiration.is_session(e: Expiration) -> bool {
+    e is .Session
+}
+
+/// The Unix-seconds value, or `.None` for a session cookie.
+pub fn Expiration.datetime(e: Expiration) -> Option<i64> {
+    match e {
+        .DateTime(t) => .Some(t),
+        .Session => .None,
+    }
+}
+
+/// Why parsing a cookie failed. The kinds are exactly the Rust
+/// crate's `ParseError` variants.
+@derive(Copy, std.Eq, std.Show)
+pub enum ParseError {
+    /// The cookie did not contain a name/value pair.
+    MissingPair,
+    /// The cookie's name was empty.
+    EmptyName,
+    /// Percent-decoding the name or value gave invalid UTF-8.
+    Utf8Error,
+    /// Invalid control character before a cookie prefix.
+    InvalidControl,
+    /// The name has a cookie prefix only after percent-decoding.
+    EncodedPrefix,
+}
+
+/// The Rust crate's description of this error.
+pub fn ParseError.as_str(e: ParseError) -> str {
+    match e {
+        .MissingPair => "the cookie is missing a name/value pair",
+        .EmptyName => "the cookie's name is empty",
+        .Utf8Error => "decoding the cookie's name or value resulted in invalid UTF-8",
+        .InvalidControl => "cookie contains an invalid control character",
+        .EncodedPrefix => "decoding the cookie's name resulted in a cookie prefix",
+    }
+}
+
+pub fn ParseError.display(e: ParseError) -> str { e.as_str() }
+
+/// Key material was too short, mirroring Rust `KeyError`.
+@derive(Copy, std.Eq, std.Show)
+pub enum KeyError {
+    TooShort { len: u64 },
+}
+
+pub fn KeyError.display(e: KeyError) -> str {
+    match e {
+        .TooShort { len } => "key material is too short: expected >= 64 bytes, got $len bytes",
+    }
+}
+
+/// Cookie name prefixes from RFC 6265bis and the layered-cookies
+/// draft, used by the parser's prefix-protection rules.
+fn has_cookie_prefix(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.starts_with("__host-") || lower.starts_with("__secure-")
+        || lower.starts_with("__http-") || lower.starts_with("__host-http-")
+}
+
+fn is_ascii_control_byte(b: u8) -> bool {
+    b < 32 || b == 127
+}
+
+/// Truncate a `Path`/`Domain` attribute value at the first `;`
+/// or ASCII control character, so attribute values set through
+/// the builder/setters can never inject extra attributes
+/// (Rust 0.18 behaviour).
+fn truncate_attribute(s: str) -> str {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 59 || is_ascii_control_byte(b) {
+            return s[0..i].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Rust `char::is_whitespace` (Unicode White_Space property),
+/// which is wider than Blood std trim: NBSP, NEL, em spaces and
+/// friends count. Cookie parsing trims with this set.
+fn is_whitespace_cp(cp: u64) -> bool {
+    match cp {
+        9 | 10 | 11 | 12 | 13 | 32 | 133 | 160 | 5760
+        | 8192 | 8193 | 8194 | 8195 | 8196 | 8197 | 8198 | 8199
+        | 8200 | 8201 | 8202 | 8232 | 8233 | 8239 | 8287 | 12288 => true,
+        _ => false,
+    }
+}
+
+fn cp_byte_len(cp: u64) -> u64 {
+    if cp < 128 { 1 } else if cp < 2048 { 2 }
+    else if cp < 65536 { 3 } else { 4 }
+}
+
+fn trim_ws_start(s: str) -> str {
+    let at: u64 = 0
+    for c in s.chars() {
+        let cp = c.to_u64()
+        if !is_whitespace_cp(cp) { break }
+        at = at + cp_byte_len(cp)
+    }
+    s[at..s.len()].clone()
+}
+
+fn trim_ws_end(s: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let cp = c.to_u64()
+        at = at + cp_byte_len(cp)
+        if !is_whitespace_cp(cp) { end = at }
+    }
+    s[0..end].clone()
+}
+
+fn trim_ws(s: str) -> str {
+    trim_ws_end(trim_ws_start(s))
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+/// An HTTP cookie: name, value and attributes. Construct with
+/// `Cookie.new`, `Cookie.build(...).build()` or `Cookie.parse`.
+/// Fields are private so `Path`/`Domain` truncation and the
+/// leading-dot domain rule cannot be bypassed.
+@derive(std.Show)
+pub struct Cookie {
+    priv name_: str,
+    priv value_: str,
+    priv expires_: Option<Expiration> = .None,
+    priv max_age_: Option<i64> = .None,
+    priv domain_: Option<str> = .None,
+    priv path_: Option<str> = .None,
+    priv secure_: Option<bool> = .None,
+    priv http_only_: Option<bool> = .None,
+    priv same_site_: Option<SameSite> = .None,
+    priv partitioned_: Option<bool> = .None,
+}
+
+/// A cookie with only a name and value, mirroring `Cookie::new`.
+pub fn Cookie.new(name: str, value: str) -> Cookie {
+    Cookie { name_: name.clone(), value_: value.clone() }
+}
+
+/// A cookie with a name and an empty value.
+pub fn Cookie.named(name: str) -> Cookie {
+    Cookie.new(name, "")
+}
+
+pub fn Cookie.name(c: Cookie) -> str { c.name_.clone() }
+pub fn Cookie.value(c: Cookie) -> str { c.value_.clone() }
+
+/// The value with one pair of surrounding double quotes removed
+/// when present, mirroring Rust `value_trimmed`.
+pub fn Cookie.value_trimmed(c: Cookie) -> str {
+    let v = c.value_.clone()
+    if v.len() >= 2 && v.byte(0) == 34 && v.byte(v.len() - 1) == 34 {
+        v[1..v.len() - 1].clone()
+    } else {
+        v.clone()
+    }
+}
+
+pub fn Cookie.name_value(c: Cookie) -> (str, str) {
+    (c.name_.clone(), c.value_.clone())
+}
+
+pub fn Cookie.name_value_trimmed(c: Cookie) -> (str, str) {
+    (c.name_.clone(), c.value_trimmed())
+}
+
+pub fn Cookie.http_only(c: Cookie) -> Option<bool> { c.http_only_ }
+pub fn Cookie.secure(c: Cookie) -> Option<bool> { c.secure_ }
+pub fn Cookie.same_site(c: Cookie) -> Option<SameSite> { c.same_site_ }
+pub fn Cookie.partitioned(c: Cookie) -> Option<bool> { c.partitioned_ }
+
+/// `Max-Age` in whole seconds (negative values parse to 0).
+pub fn Cookie.max_age(c: Cookie) -> Option<i64> { c.max_age_ }
+
+pub fn Cookie.path(c: Cookie) -> Option<str> { c.path_.clone() }
+
+/// The domain with one leading `.` stripped, like Rust.
+pub fn Cookie.domain(c: Cookie) -> Option<str> {
+    match c.domain_.clone() {
+        .Some(d) => .Some(if d.starts_with(".") { d[1..d.len()].clone() } else { d.clone() }),
+        .None => .None,
+    }
+}
+
+pub fn Cookie.expires(c: Cookie) -> Option<Expiration> { c.expires_ }
+
+/// The expiration as Unix seconds, `.None` when unset or
+/// session-only.
+pub fn Cookie.expires_datetime(c: Cookie) -> Option<i64> {
+    match c.expires_ {
+        .Some(e) => e.datetime(),
+        .None => .None,
+    }
+}
+
+pub fn Cookie.set_name(mut c: Cookie, name: str) { c.name_ = name.clone() }
+pub fn Cookie.set_value(mut c: Cookie, value: str) { c.value_ = value.clone() }
+
+pub fn Cookie.set_http_only(mut c: Cookie, value: Option<bool>) {
+    c.http_only_ = value
+}
+
+pub fn Cookie.set_secure(mut c: Cookie, value: Option<bool>) {
+    c.secure_ = value
+}
+
+pub fn Cookie.set_same_site(mut c: Cookie, value: Option<SameSite>) {
+    c.same_site_ = value
+}
+
+pub fn Cookie.set_partitioned(mut c: Cookie, value: Option<bool>) {
+    c.partitioned_ = value
+}
+
+/// Set `Max-Age` in whole seconds; `.None` unsets it.
+pub fn Cookie.set_max_age(mut c: Cookie, seconds: Option<i64>) {
+    c.max_age_ = seconds
+}
+
+pub fn Cookie.set_path(mut c: Cookie, path: str) {
+    c.path_ = .Some(truncate_attribute(path))
+}
+
+pub fn Cookie.unset_path(mut c: Cookie) { c.path_ = .None }
+
+pub fn Cookie.set_domain(mut c: Cookie, domain: str) {
+    c.domain_ = .Some(truncate_attribute(domain))
+}
+
+pub fn Cookie.unset_domain(mut c: Cookie) { c.domain_ = .None }
+
+/// Latest expiration Rust will serialize (9999-12-31 23:59:59 UTC).
+pub const MAX_EXPIRES_UNIX: i64 = 253402300799
+
+pub fn Cookie.set_expires(mut c: Cookie, when: Expiration) {
+    c.expires_ = .Some(match when {
+        .DateTime(t) => .DateTime(if t > MAX_EXPIRES_UNIX { MAX_EXPIRES_UNIX } else { t }),
+        .Session => .Session,
+    })
+}
+
+pub fn Cookie.unset_expires(mut c: Cookie) { c.expires_ = .None }
+
+/// Twenty years from `now_unix`, mirroring Rust
+/// `make_permanent` (which reads the clock there).
+pub fn Cookie.make_permanent(mut c: Cookie, now_unix: i64) {
+    let twenty_years: i64 = 365 * 20 * 86400
+    c.set_max_age(.Some(twenty_years))
+    c.set_expires(.DateTime(now_unix + twenty_years))
+}
+
+/// Empty value, `Max-Age=0`, expired a year before `now_unix`,
+/// mirroring Rust `make_removal`.
+pub fn Cookie.make_removal(mut c: Cookie, now_unix: i64) {
+    c.set_value("")
+    c.set_max_age(.Some(0))
+    c.set_expires(.DateTime(now_unix - 365 * 86400))
+}
+
+/// Equality exactly as Rust's `PartialEq for Cookie`: name,
+/// value, HttpOnly, Secure, Partitioned, Max-Age and Expires
+/// must match; Path and Domain compare case-insensitively;
+/// SameSite is (as upstream) not compared.
+pub fn Cookie.eq(a: Cookie, b: Cookie) -> bool {
+    if a.name_ != b.name_ || a.value_ != b.value_
+        || a.http_only_ != b.http_only_ || a.secure_ != b.secure_
+        || a.partitioned_ != b.partitioned_ || a.max_age_ != b.max_age_
+        || a.expires_ != b.expires_ {
+        return false
+    }
+    let path_ok = match (a.path(), b.path()) {
+        (.Some(x), .Some(y)) => eq_ignore_ascii_case(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+    let domain_ok = match (a.domain(), b.domain()) {
+        (.Some(x), .Some(y)) => eq_ignore_ascii_case(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+    path_ok && domain_ok
+}
+
+// ---- Cookie dates (Expires) ----
+
+const WEEKDAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const WEEKDAYS_FULL: [str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+]
+const MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's
+/// algorithm), valid for the full cookie year range.
+fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Render Unix seconds as an IMF-fixdate, the format Rust
+/// writes for `Expires`: `Wed, 21 Oct 2015 07:28:00 GMT`.
+pub fn format_expires(unix: i64) -> str {
+    let days = if unix >= 0 { unix / 86400 } else { (unix - 86399) / 86400 }
+    let secs = unix - days * 86400
+    let (year, month, day) = civil_from_days(days)
+    // 1970-01-01 was a Thursday; WEEKDAYS starts at Monday.
+    let wd = ((days % 7) + 7 + 3) % 7
+    let weekday = WEEKDAYS[wd.to_u64()]
+    let mon = MONTHS[(month - 1).to_u64()]
+    let hh = pad2(secs / 3600)
+    let mm = pad2((secs % 3600) / 60)
+    let ss = pad2(secs % 60)
+    "$weekday, ${pad2(day)} $mon $year $hh:$mm:$ss GMT"
+}
+
+fn parse_uint(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_i64()
+        if n > 999999999 { return .None }
+    }
+    .Some(n)
+}
+
+fn month_number(name: str) -> Option<i64> {
+    for i in 0..12 {
+        if eq_ignore_ascii_case(name, MONTHS[i]) {
+            return .Some(i.to_i64() + 1)
+        }
+    }
+    .None
+}
+
+fn is_weekday_name(s: str) -> bool {
+    for i in 0..7 {
+        if eq_ignore_ascii_case(s, WEEKDAYS[i])
+            || eq_ignore_ascii_case(s, WEEKDAYS_FULL[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn date_to_unix(
+    year_in: i64, month: i64, day: i64,
+    hour: i64, minute: i64, second: i64,
+) -> Option<i64> {
+    // Two-digit years: 0-69 -> 2000s, 70-99 -> 1900s, like Rust.
+    let year = if year_in >= 0 && year_in <= 69 {
+        year_in + 2000
+    } else if year_in >= 70 && year_in <= 99 {
+        year_in + 1900
+    } else {
+        year_in
+    }
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)
+        || hour > 23 || minute > 59 || second > 60 {
+        return .None
+    }
+    .Some(days_from_civil(year, month, day) * 86400
+        + hour * 3600 + minute * 60 + second)
+}
+
+fn parse_hms(s: str) -> Option<(i64, i64, i64)> {
+    let parts = s.split(":")
+    if parts.len() != 3 { return .None }
+    match (parse_uint(parts[0]), parse_uint(parts[1]), parse_uint(parts[2])) {
+        (.Some(h), .Some(m), .Some(sec)) => .Some((h, m, sec)),
+        _ => .None,
+    }
+}
+
+/// Parse a cookie `Expires` date in any of the four formats
+/// Rust accepts: IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`),
+/// RFC 850 (`Wednesday, 21-Oct-15 07:28:00 GMT`), asctime
+/// (`Wed Oct 21 07:28:00 2015`) and dashed
+/// (`Wed, 21-Oct-2015 07:28:00 GMT`). Weekday is optional where
+/// Rust makes it optional and is not checked against the date.
+/// Returns Unix seconds, `.None` when unparseable.
+pub fn parse_expires(s: str) -> Option<i64> {
+    let text = trim_ws(s)
+    // Drop an optional trailing GMT.
+    let body = if text.ends_with(" GMT") {
+        trim_ws(text[0..text.len() - 4].clone())
+    } else {
+        text
+    }
+    // Drop an optional weekday prefix: "Wed, " / "Wednesday, " /
+    // "Wed " (asctime).
+    let comma = try { body.find(", ")? } catch {
+        std.NotFound { .. } => body.len(),
+    }
+    let rest = if comma < body.len() && is_weekday_name(body[0..comma]) {
+        body[comma + 2..body.len()].clone()
+    } else {
+        body.clone()
+    }
+    let all_fields = rest.split_whitespace()
+    // asctime carries its weekday space-separated: Wed Oct 21 ...
+    let fields = if all_fields.len() == 5 && is_weekday_name(all_fields[0]) {
+        let tail = Vec.new<str>()
+        for i in 1..5 { tail.push(all_fields[i].clone()) }
+        tail
+    } else {
+        all_fields
+    }
+    if fields.len() == 4 {
+        // 21 Oct 2015 07:28:00  |  Oct 21 07:28:00 2015 (asctime
+        // after weekday removal)
+        if month_number(fields[1]) is .Some(month) {
+            match (parse_uint(fields[0]), parse_uint(fields[2]), parse_hms(fields[3])) {
+                (.Some(day), .Some(year), .Some((h, m, sec))) =>
+                    return date_to_unix(year, month, day, h, m, sec),
+                _ => return .None,
+            }
+        }
+        if month_number(fields[0]) is .Some(month) {
+            match (parse_uint(fields[1]), parse_hms(fields[2]), parse_uint(fields[3])) {
+                (.Some(day), .Some((h, m, sec)), .Some(year)) =>
+                    return date_to_unix(year, month, day, h, m, sec),
+                _ => return .None,
+            }
+        }
+        return .None
+    }
+    if fields.len() == 2 {
+        // 21-Oct-2015 07:28:00  |  21-Oct-15 07:28:00
+        let dmy = fields[0].split("-")
+        if dmy.len() == 3 {
+            match (parse_uint(dmy[0]), month_number(dmy[1]),
+                   parse_uint(dmy[2]), parse_hms(fields[1])) {
+                (.Some(day), .Some(month), .Some(year), .Some((h, m, sec))) =>
+                    return date_to_unix(year, month, day, h, m, sec),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+// ---- Percent-encoding (Rust `percent-encode` feature) ----
+
+/// Bytes the Rust crate percent-encodes in names/values: the
+/// WHATWG userinfo set plus `(`, `)` and `,`, plus all controls
+/// and non-ASCII bytes.
+fn byte_needs_encoding(b: u8) -> bool {
+    if b <= 32 || b >= 127 { return true }
+    match b {
+        34 | 35 | 37 | 40 | 41 | 44 | 47 | 58 | 59 | 60 | 61 | 62
+        | 63 | 64 | 91 | 92 | 93 | 94 | 96 | 123 | 124 | 125 => true,
+        _ => false,
+    }
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Percent-encode a cookie name or value with the Rust crate's
+/// encoding set, e.g. `my name` -> `my%20name`.
+pub fn percent_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if byte_needs_encoding(b) {
+            out.push("%")
+            out.push(HEX[(b / 16).to_u64()..(b / 16).to_u64() + 1].clone())
+            out.push(HEX[(b % 16).to_u64()..(b % 16).to_u64() + 1].clone())
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+/// Percent-decode; invalid `%` sequences stay literal, like the
+/// `percent-encoding` crate. Fails `Utf8Error` when the decoded
+/// bytes are not valid UTF-8.
+pub fn percent_decode(s: str) -> str fails { ParseError } {
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 37 && i + 2 < s.len() {
+            match (hex_value(s.byte(i + 1)), hex_value(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    bytes.push(hi * 16 + lo)
+                    i = i + 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        bytes.push(s.byte(i))
+        i = i + 1
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed => fail .Utf8Error,
+    }
+}
+
+// ---- Serialization ----
+
+fn fmt_parameters(c: Cookie) -> str {
+    let out = ""
+    if c.http_only_ == .Some(true) { out.push("; HttpOnly") }
+    if c.same_site_ is .Some(ss) {
+        out.push("; SameSite=${ss.display()}")
+    }
+    if c.partitioned_ == .Some(true) { out.push("; Partitioned") }
+    // Secure is implied by Partitioned, and by SameSite=None
+    // unless Secure was explicitly set to false (Rust rule).
+    if c.secure_ == .Some(true) || c.partitioned_ == .Some(true)
+        || (c.secure_ is .None && c.same_site_ == .Some(.None)) {
+        out.push("; Secure")
+    }
+    if c.path_ is .Some(p) { out.push("; Path=$p") }
+    if c.domain() is .Some(d) { out.push("; Domain=$d") }
+    if c.max_age_ is .Some(age) {
+        out.push("; Max-Age=")
+        std.text.push_i64(mut out, age)
+    }
+    if c.expires_datetime() is .Some(t) {
+        out.push("; Expires=${format_expires(t)}")
+    }
+    out
+}
+
+/// Serialize as a `Set-Cookie` header value, in Rust's exact
+/// attribute order: HttpOnly, SameSite, Partitioned, Secure,
+/// Path, Domain, Max-Age, Expires. Does not percent-encode.
+pub fn Cookie.to_string(c: Cookie) -> str {
+    "${c.name_}=${c.value_}${fmt_parameters(c)}"
+}
+
+/// Only `name=value`, no attributes (for `Cookie` headers).
+pub fn Cookie.stripped(c: Cookie) -> str {
+    "${c.name_}=${c.value_}"
+}
+
+/// `Set-Cookie` value with name and value percent-encoded.
+pub fn Cookie.encoded(c: Cookie) -> str {
+    "${percent_encode(c.name_)}=${percent_encode(c.value_)}${fmt_parameters(c)}"
+}
+
+/// Percent-encoded `name=value` only.
+pub fn Cookie.stripped_encoded(c: Cookie) -> str {
+    "${percent_encode(c.name_)}=${percent_encode(c.value_)}"
+}
+
+// ---- Builder ----
+
+/// Builder for a `Cookie`, mirroring Rust `CookieBuilder`.
+/// Each method returns a new builder; finish with `.build()`.
+@derive(std.Show)
+pub struct CookieBuilder {
+    priv cookie_: Cookie,
+}
+
+/// Start building from a name/value pair: `Cookie.build("n", "v")`.
+pub fn Cookie.build(name: str, value: str) -> CookieBuilder {
+    CookieBuilder { cookie_: Cookie.new(name, value) }
+}
+
+/// Start building from an existing cookie.
+pub fn Cookie.build_from(c: Cookie) -> CookieBuilder {
+    CookieBuilder { cookie_: c.clone() }
+}
+
+pub fn CookieBuilder.new(name: str, value: str) -> CookieBuilder {
+    Cookie.build(name, value)
+}
+
+pub fn CookieBuilder.expires(b: CookieBuilder, when: Expiration) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_expires(when)
+    CookieBuilder { cookie_: c }
+}
+
+/// Session-only expiration.
+pub fn CookieBuilder.session(b: CookieBuilder) -> CookieBuilder {
+    b.expires(.Session)
+}
+
+pub fn CookieBuilder.max_age(b: CookieBuilder, seconds: i64) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_max_age(.Some(seconds))
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.domain(b: CookieBuilder, domain: str) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_domain(domain)
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.path(b: CookieBuilder, path: str) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_path(path)
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.secure(b: CookieBuilder, value: bool) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_secure(.Some(value))
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.http_only(b: CookieBuilder, value: bool) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_http_only(.Some(value))
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.same_site(b: CookieBuilder, value: SameSite) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_same_site(.Some(value))
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.partitioned(b: CookieBuilder, value: bool) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.set_partitioned(.Some(value))
+    CookieBuilder { cookie_: c }
+}
+
+/// Twenty years from `now_unix` (Rust `permanent`, clock-free).
+pub fn CookieBuilder.permanent(b: CookieBuilder, now_unix: i64) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.make_permanent(now_unix)
+    CookieBuilder { cookie_: c }
+}
+
+/// A removal cookie as of `now_unix` (Rust `removal`).
+pub fn CookieBuilder.removal(b: CookieBuilder, now_unix: i64) -> CookieBuilder {
+    let c = b.cookie_.clone()
+    c.make_removal(now_unix)
+    CookieBuilder { cookie_: c }
+}
+
+pub fn CookieBuilder.inner(b: CookieBuilder) -> Cookie { b.cookie_.clone() }
+
+pub fn CookieBuilder.build(b: CookieBuilder) -> Cookie { b.cookie_.clone() }
+
+/// Alias of `build`, like Rust.
+pub fn CookieBuilder.finish(b: CookieBuilder) -> Cookie { b.build() }
+
+// ---- Parsing ----
+
+/// Trim a name/pair without letting trimming create a cookie
+/// prefix the browser never saw (Rust `trim_name`): leading
+/// space/tab before a `__Host-`-style prefix is kept, and other
+/// leading control characters there are an error.
+fn trim_name(s: str) -> str fails { ParseError } {
+    let end_trimmed = trim_ws_end(s)
+    let start: u64 = 0
+    loop {
+        if start >= end_trimmed.len() { break }
+        let b = end_trimmed.byte(start)
+        if b != 32 && b != 9 { break }
+        start = start + 1
+    }
+    let stripped = end_trimmed[start..end_trimmed.len()].clone()
+    let name = trim_ws_start(stripped)
+    if stripped.len() == name.len() || !has_cookie_prefix(name) {
+        return name
+    }
+    for i in 0..stripped.len() - name.len() {
+        let b = stripped.byte(i)
+        if is_ascii_control_byte(b) && b != 9 {
+            fail .InvalidControl
+        }
+    }
+    stripped
+}
+
+fn parse_max_age(v: str) -> Option<i64> {
+    let text = v.clone()
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..text.len()].clone() } else { text }
+    if digits.len() == 0 { return .None }
+    let n: i64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let d = (b - 48).to_i64()
+        if n > (9223372036854775807 - d) / 10 {
+            n = 9223372036854775807
+        } else {
+            n = n * 10 + d
+        }
+    }
+    // RFC 6265 5.2.2: negative means expire immediately.
+    .Some(if negative { 0 } else { n })
+}
+
+fn parse_cookie(s: str, decode: bool) -> Cookie fails { ParseError } {
+    let attributes = s.split(";")
+    let key_value = attributes[0].clone()
+    let eq = try { key_value.find("=")? } catch {
+        std.NotFound { .. } => fail .MissingPair,
+    }
+    let raw_name = trim_name(key_value[0..eq].clone())?
+    let raw_value = trim_ws(key_value[eq + 1..key_value.len()].clone())
+    if raw_name.len() == 0 {
+        fail .EmptyName
+    }
+    let name = raw_name.clone()
+    let value = raw_value.clone()
+    if decode {
+        name = percent_decode(raw_name)?
+        value = percent_decode(raw_value)?
+        // Browsers do not decode names, so a prefix that only
+        // appears after decoding was never held to its rules.
+        if has_cookie_prefix(name) && !has_cookie_prefix(raw_name) {
+            fail .EncodedPrefix
+        }
+    }
+    let cookie = Cookie.new(name, value)
+    for i in 1..attributes.len() {
+        let attr = attributes[i].clone()
+        let eq_at = try { attr.find("=")? } catch {
+            std.NotFound { .. } => attr.len(),
+        }
+        let key = std.text.lower(trim_ws(attr[0..eq_at].clone()))
+        let attr_value: Option<str> = if eq_at < attr.len() {
+            Option.Some(trim_ws(attr[eq_at + 1..attr.len()].clone()))
+        } else {
+            .None
+        }
+        if key == "secure" {
+            cookie.secure_ = .Some(true)
+        } else if key == "httponly" {
+            cookie.http_only_ = .Some(true)
+        } else if key == "partitioned" {
+            cookie.partitioned_ = .Some(true)
+        } else if key == "max-age" {
+            if attr_value is .Some(v) {
+                if parse_max_age(v) is .Some(age) {
+                    cookie.max_age_ = .Some(age)
+                }
+            }
+        } else if key == "domain" {
+            if attr_value is .Some(d) && d.len() > 0 {
+                cookie.domain_ = .Some(d.clone())
+            }
+        } else if key == "path" {
+            if attr_value is .Some(p) {
+                cookie.path_ = .Some(p.clone())
+            }
+        } else if key == "samesite" {
+            if attr_value is .Some(v) {
+                if eq_ignore_ascii_case(v, "strict") {
+                    cookie.same_site_ = .Some(.Strict)
+                } else if eq_ignore_ascii_case(v, "lax") {
+                    cookie.same_site_ = .Some(.Lax)
+                } else if eq_ignore_ascii_case(v, "none") {
+                    cookie.same_site_ = .Some(.None)
+                }
+                // Invalid SameSite values are ignored, like Rust.
+            }
+        } else if key == "expires" {
+            if attr_value is .Some(v) {
+                if parse_expires(v) is .Some(t) {
+                    cookie.set_expires(.DateTime(t))
+                }
+            }
+        }
+        // Unknown attributes are ignored, like Rust.
+    }
+    cookie
+}
+
+/// Parse a `Set-Cookie` header value, mirroring `Cookie::parse`.
+/// Unknown attributes are ignored; only a missing `=`, an empty
+/// name, or a prefix-protection violation fails.
+pub fn Cookie.parse(s: str) -> Cookie fails { ParseError } {
+    parse_cookie(s, false)?
+}
+
+/// Parse and percent-decode the name and value, mirroring
+/// `Cookie::parse_encoded`.
+pub fn Cookie.parse_encoded(s: str) -> Cookie fails { ParseError } {
+    parse_cookie(s, true)?
+}
+
+fn split_parse_impl(s: str, decode: bool) -> Vec<Result<Cookie, ParseError>> {
+    let out = Vec.new<Result<Cookie, ParseError>>()
+    for segment in s.split(";") {
+        if trim_ws(segment).len() == 0 { continue }
+        let pair = try { trim_name(segment)? } catch {
+            e => {
+                out.push(.Err(e))
+                continue
+            }
+        }
+        let parsed: Result<Cookie, ParseError> = try { Result.Ok(parse_cookie(pair, decode)?) } catch {
+            ParseError.MissingPair => .Err(.MissingPair),
+            ParseError.EmptyName => .Err(.EmptyName),
+            ParseError.Utf8Error => .Err(.Utf8Error),
+            ParseError.InvalidControl => .Err(.InvalidControl),
+            ParseError.EncodedPrefix => .Err(.EncodedPrefix),
+        }
+        out.push(parsed)
+    }
+    out
+}
+
+/// Split a `Cookie` request header into name/value cookies,
+/// mirroring `Cookie::split_parse`. Empty segments are skipped;
+/// malformed pairs come back as `.Err` entries in place.
+pub fn split_parse(s: str) -> Vec<Result<Cookie, ParseError>> {
+    split_parse_impl(s, false)
+}
+
+/// `split_parse` with percent-decoding of names and values.
+pub fn split_parse_encoded(s: str) -> Vec<Result<Cookie, ParseError>> {
+    split_parse_impl(s, true)
+}
+
+/// The successfully parsed cookies from a `Cookie` header,
+/// skipping malformed pairs. Convenience over `split_parse`.
+pub fn parse_header(s: str) -> Vec<Cookie> {
+    let out = Vec.new<Cookie>()
+    for result in split_parse(s) {
+        if result is .Ok(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+// ---- Cookie jar ----
+
+@derive(std.Show)
+priv struct DeltaCookie {
+    cookie_: Cookie,
+    removed_: bool,
+}
+
+/// A collection of cookies that tracks modifications, mirroring
+/// Rust `CookieJar`: `add_original` seeds cookies received from
+/// the client, `add`/`remove` record changes, and `delta()`
+/// yields exactly the cookies to send back as `Set-Cookie`
+/// headers. Iteration order is insertion order (Rust's is
+/// unspecified hash order).
+@derive(std.Show)
+pub struct CookieJar {
+    priv original_: Vec<Cookie> = [],
+    priv delta_: Vec<DeltaCookie> = [],
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar {}
+}
+
+fn jar_replace(mut list: Vec<Cookie>, c: Cookie) {
+    for i in 0..list.len() {
+        if list[i].name_ == c.name_ {
+            list[i] = c.clone()
+            return
+        }
+    }
+    list.push(c.clone())
+}
+
+fn jar_find(list: Vec<Cookie>, name: str) -> Option<Cookie> {
+    for c in list {
+        if c.name_ == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// The current cookie with this name, if any and not removed.
+pub fn CookieJar.get(jar: CookieJar, name: str) -> Option<Cookie> {
+    for d in jar.delta_ {
+        if d.cookie_.name_ == name {
+            return if d.removed_ { .None } else { .Some(d.cookie_.clone()) }
+        }
+    }
+    jar_find(jar.original_, name)
+}
+
+/// Seed a cookie as originally received; not part of the delta.
+pub fn CookieJar.add_original(mut jar: CookieJar, c: Cookie) {
+    jar_replace(mut jar.original_, c)
+}
+
+/// Add or replace a cookie, recording it in the delta.
+pub fn CookieJar.add(mut jar: CookieJar, c: Cookie) {
+    for i in 0..jar.delta_.len() {
+        if jar.delta_[i].cookie_.name_ == c.name_ {
+            jar.delta_[i] = DeltaCookie { cookie_: c.clone(), removed_: false }
+            return
+        }
+    }
+    jar.delta_.push(DeltaCookie { cookie_: c.clone(), removed_: false })
+}
+
+/// Remove a cookie. If it was an original cookie, a removal
+/// cookie (empty value, `Max-Age=0`, past `Expires` as of
+/// `now_unix`) is recorded in the delta so the client deletes
+/// it; otherwise it simply leaves the delta. Attributes on the
+/// passed cookie (e.g. `Path`) are kept on the removal cookie,
+/// like Rust.
+pub fn CookieJar.remove(mut jar: CookieJar, c: Cookie, now_unix: i64) {
+    let is_original = jar_find(jar.original_, c.name_) is .Some(_)
+    if is_original {
+        let removal = c.clone()
+        removal.make_removal(now_unix)
+        for i in 0..jar.delta_.len() {
+            if jar.delta_[i].cookie_.name_ == c.name_ {
+                jar.delta_[i] = DeltaCookie { cookie_: removal.clone(), removed_: true }
+                return
+            }
+        }
+        jar.delta_.push(DeltaCookie { cookie_: removal, removed_: true })
+    } else {
+        let kept = Vec.new<DeltaCookie>()
+        for d in jar.delta_ {
+            if d.cookie_.name_ != c.name_ { kept.push(d.clone()) }
+        }
+        jar.delta_ = kept
+    }
+}
+
+/// `remove` by name only.
+pub fn CookieJar.remove_named(mut jar: CookieJar, name: str, now_unix: i64) {
+    jar.remove(Cookie.named(name), now_unix)
+}
+
+/// Forget a cookie entirely, original and delta, with no
+/// removal cookie sent to the client.
+pub fn CookieJar.force_remove(mut jar: CookieJar, name: str) {
+    let kept_original = Vec.new<Cookie>()
+    for c in jar.original_ {
+        if c.name_ != name { kept_original.push(c.clone()) }
+    }
+    jar.original_ = kept_original
+    let kept_delta = Vec.new<DeltaCookie>()
+    for d in jar.delta_ {
+        if d.cookie_.name_ != name { kept_delta.push(d.clone()) }
+    }
+    jar.delta_ = kept_delta
+}
+
+/// Discard all recorded changes.
+pub fn CookieJar.reset_delta(mut jar: CookieJar) {
+    jar.delta_ = []
+}
+
+/// Cookies changed since the originals: send each as a
+/// `Set-Cookie` header. Removal cookies are included.
+pub fn CookieJar.delta(jar: CookieJar) -> Vec<Cookie> {
+    let out = Vec.new<Cookie>()
+    for d in jar.delta_ { out.push(d.cookie_.clone()) }
+    out
+}
+
+/// All cookies currently in the jar (originals plus delta,
+/// removals excluded).
+pub fn CookieJar.iter(jar: CookieJar) -> Vec<Cookie> {
+    let out = Vec.new<Cookie>()
+    for d in jar.delta_ {
+        if !d.removed_ { out.push(d.cookie_.clone()) }
+    }
+    for c in jar.original_ {
+        let shadowed = false
+        for d in jar.delta_ {
+            if d.cookie_.name_ == c.name_ { shadowed = true }
+        }
+        if !shadowed { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Number of cookies currently in the jar.
+pub fn CookieJar.len(jar: CookieJar) -> u64 {
+    jar.iter().len()
+}
+
+pub fn CookieJar.is_empty(jar: CookieJar) -> bool {
+    jar.len() == 0
+}
+
+/// All current cookies as one `Cookie` request header value:
+/// `a=1; b=2`. Convenience; Rust leaves this to the caller.
+pub fn CookieJar.header_value(jar: CookieJar) -> str {
+    let out = ""
+    let cookies = jar.iter()
+    for i in 0..cookies.len() {
+        if i > 0 { out.push("; ") }
+        out.push(cookies[i].stripped())
+    }
+    out
+}
+
+// ---- Prefix jars (__Host- / __Secure-) ----
+
+/// Which cookie-name prefix to enforce, mirroring Rust's
+/// `Host` and `Secure` prefix types. Blood has no borrowed
+/// sub-jar views, so these are operations on the jar itself:
+/// `jar.add_prefixed(.Host, cookie)`, `jar.get_prefixed(...)`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Prefix {
+    Host,
+    Secure,
+}
+
+pub fn Prefix.prefix_str(p: Prefix) -> str {
+    match p {
+        .Host => "__Host-",
+        .Secure => "__Secure-",
+    }
+}
+
+/// Force the attributes the prefix requires: `__Host-` sets
+/// Secure, `Path=/` and no Domain; `__Secure-` sets Secure.
+pub fn Prefix.conform(p: Prefix, c: Cookie) -> Cookie {
+    let out = c.clone()
+    out.set_secure(.Some(true))
+    if p == .Host {
+        out.set_path("/")
+        out.unset_domain()
+    }
+    out
+}
+
+/// Prefix the name and conform the attributes.
+pub fn Prefix.apply(p: Prefix, c: Cookie) -> Cookie {
+    let renamed = c.clone()
+    renamed.set_name("${p.prefix_str()}${c.name_}")
+    p.conform(renamed)
+}
+
+pub fn CookieJar.add_prefixed(mut jar: CookieJar, p: Prefix, c: Cookie) {
+    jar.add(p.apply(c))
+}
+
+pub fn CookieJar.add_original_prefixed(mut jar: CookieJar, p: Prefix, c: Cookie) {
+    jar.add_original(p.apply(c))
+}
+
+/// Look up by unprefixed name; the returned cookie's name has
+/// the prefix clipped off, like Rust.
+pub fn CookieJar.get_prefixed(jar: CookieJar, p: Prefix, name: str) -> Option<Cookie> {
+    match jar.get("${p.prefix_str()}$name") {
+        .Some(c) => {
+            let clipped = c.clone()
+            clipped.set_name(name)
+            .Some(clipped)
+        }
+        .None => .None,
+    }
+}
+
+pub fn CookieJar.remove_prefixed(
+    mut jar: CookieJar, p: Prefix, c: Cookie, now_unix: i64,
+) {
+    jar.remove(p.apply(c), now_unix)
+}
+
+// ---- Signed and private jars ----
+
+/// A 64-byte key: 32 bytes for signing (HMAC-SHA256) followed
+/// by 32 bytes for encryption (AES-256-GCM), mirroring Rust
+/// `Key`. Keep it secret; `master()` exposes the raw bytes
+/// only so callers can persist a key they supplied.
+pub struct Key {
+    priv bytes_: Vec<u8>,
+}
+
+/// Build a key from at least 64 bytes of key material; extra
+/// bytes are ignored, like Rust. Fails `TooShort` below 64.
+pub fn Key.from_bytes(bytes: Vec<u8>) -> Key fails { KeyError } {
+    if bytes.len() < 64 {
+        fail .TooShort { len: bytes.len() }
+    }
+    let out = Vec.new<u8>()
+    for i in 0..64 { out.push(bytes[i]) }
+    Key { bytes_: out }
+}
+
+/// Expand a master key of at least 32 bytes into a full key
+/// with HKDF-SHA256, exactly like Rust `Key::derive_from`
+/// (same info string, so keys interoperate).
+pub fn Key.derive_from(master: Vec<u8>) -> Key fails { KeyError } {
+    if master.len() < 32 {
+        fail .TooShort { len: master.len() }
+    }
+    let info = std.bytes.of_str("COOKIE;SIGNED:HMAC-SHA256;PRIVATE:AEAD-AES-256-GCM")
+    // Length was prechecked, so expansion cannot fail here.
+    let expanded = try { std.crypto.hkdf_sha256_expand(master, info, 64)? } catch {
+        std.crypto.HkdfError.OutputTooLong => Vec.filled<u8>(64, 0),
+    }
+    Key { bytes_: expanded }
+}
+
+pub fn Key.signing(k: Key) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..32 { out.push(k.bytes_[i]) }
+    out
+}
+
+pub fn Key.encryption(k: Key) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 32..64 { out.push(k.bytes_[i]) }
+    out
+}
+
+pub fn Key.master(k: Key) -> Vec<u8> { k.bytes_.clone() }
+
+fn base64_encode(bytes: Vec<u8>) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+fn base64_decode(s: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Sign a cookie's value: new value is
+/// `base64(HMAC-SHA256(value)) ++ value`, wire-compatible with
+/// Rust's signed jar.
+pub fn sign_cookie(key: Key, c: Cookie) -> Cookie {
+    let mac = std.crypto.hmac_sha256(key.signing(), std.bytes.of_str(c.value_))
+    let mac_bytes = Vec.new<u8>()
+    for i in 0..32 { mac_bytes.push(mac[i]) }
+    let out = c.clone()
+    out.set_value("${base64_encode(mac_bytes)}${c.value_}")
+    out
+}
+
+/// Verify a signed cookie; `.Some` with the original value
+/// restored, `.None` when the digest is missing or wrong.
+pub fn verify_cookie(key: Key, c: Cookie) -> Option<Cookie> {
+    let value = c.value_.clone()
+    if value.len() < 44 { return .None }
+    // The 44-char digest must end on a char boundary.
+    if !value.is_char_boundary(44) { return .None }
+    let digest = match base64_decode(value[0..44].clone()) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let original = value[44..value.len()].clone()
+    if !std.crypto.hmac_sha256_verify(
+        key.signing(), std.bytes.of_str(original), digest,
+    ) {
+        return .None
+    }
+    let out = c.clone()
+    out.set_value(original)
+    .Some(out)
+}
+
+pub fn CookieJar.add_signed(mut jar: CookieJar, key: Key, c: Cookie) {
+    jar.add(sign_cookie(key, c))
+}
+
+pub fn CookieJar.add_original_signed(mut jar: CookieJar, key: Key, c: Cookie) {
+    jar.add_original(sign_cookie(key, c))
+}
+
+/// Get and verify a signed cookie; tampered values read as
+/// absent, like Rust.
+pub fn CookieJar.get_signed(jar: CookieJar, key: Key, name: str) -> Option<Cookie> {
+    match jar.get(name) {
+        .Some(c) => verify_cookie(key, c),
+        .None => .None,
+    }
+}
+
+pub fn CookieJar.remove_signed(
+    mut jar: CookieJar, key: Key, c: Cookie, now_unix: i64,
+) {
+    let _ = key
+    jar.remove(c, now_unix)
+}
+
+/// Why private-cookie encryption failed.
+@derive(Copy, std.Eq, std.Show)
+pub enum SecureError {
+    BadNonceLength { len: u64 },
+}
+
+pub fn SecureError.display(e: SecureError) -> str {
+    match e {
+        .BadNonceLength { len } =>
+            "private cookie nonce must be 12 bytes, got $len",
+    }
+}
+
+/// Encrypt a cookie's value with AES-256-GCM: new value is
+/// `base64(nonce ++ ciphertext ++ tag)` with the cookie name
+/// as associated data, wire-compatible with Rust's private
+/// jar. `nonce` must be 12 fresh random bytes, never reused
+/// with the same key; this package has no randomness cap, so
+/// the caller supplies it.
+pub fn encrypt_cookie(
+    key: Key, c: Cookie, nonce: Vec<u8>,
+) -> Cookie fails { SecureError } {
+    if nonce.len() != 12 {
+        fail .BadNonceLength { len: nonce.len() }
+    }
+    let aead = try { std.crypto.AesGcmKey.new(key.encryption())? } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong =>
+            fail .BadNonceLength { len: nonce.len() },
+    }
+    let sealed = std.bytes.Bytes.new()
+    let _ = try {
+        aead.seal(nonce, std.bytes.of_str(c.name_),
+                  std.bytes.of_str(c.value_), mut sealed)?
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong =>
+            fail .BadNonceLength { len: nonce.len() },
+    }
+    let data = Vec.new<u8>()
+    for b in nonce { data.push(b) }
+    for b in sealed.into_vec() { data.push(b) }
+    let out = c.clone()
+    out.set_value(base64_encode(data))
+    out
+}
+
+/// Decrypt a private cookie; `.None` when the value is not a
+/// valid seal for this key and cookie name.
+pub fn decrypt_cookie(key: Key, c: Cookie) -> Option<Cookie> {
+    let data = match base64_decode(c.value_) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    if data.len() <= 12 { return .None }
+    let nonce = Vec.new<u8>()
+    for i in 0..12 { nonce.push(data[i]) }
+    let sealed = Vec.new<u8>()
+    for i in 12..data.len() { sealed.push(data[i]) }
+    let aead = try { std.crypto.AesGcmKey.new(key.encryption())? } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => return .None,
+    }
+    let plain = std.bytes.Bytes.new()
+    let _ = try {
+        aead.open(nonce, std.bytes.of_str(c.name_), sealed, mut plain)?
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => return .None,
+    }
+    let value = try { plain.to_str()? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let out = c.clone()
+    out.set_value(value)
+    .Some(out)
+}
+
+pub fn CookieJar.add_private_with_nonce(
+    mut jar: CookieJar, key: Key, c: Cookie, nonce: Vec<u8>,
+) fails { SecureError } {
+    jar.add(encrypt_cookie(key, c, nonce)?)
+}
+
+pub fn CookieJar.add_original_private_with_nonce(
+    mut jar: CookieJar, key: Key, c: Cookie, nonce: Vec<u8>,
+) fails { SecureError } {
+    jar.add_original(encrypt_cookie(key, c, nonce)?)
+}
+
+/// Get and decrypt a private cookie; invalid seals read as
+/// absent, like Rust.
+pub fn CookieJar.get_private(jar: CookieJar, key: Key, name: str) -> Option<Cookie> {
+    match jar.get(name) {
+        .Some(c) => decrypt_cookie(key, c),
+        .None => .None,
+    }
+}
+
+pub fn CookieJar.remove_private(
+    mut jar: CookieJar, key: Key, c: Cookie, now_unix: i64,
+) {
+    let _ = key
+    jar.remove(c, now_unix)
+}

@@ -1,0 +1,505 @@
+namespace cookie.tests
+
+// Test vectors ported from the Rust cookie 0.18.4 test suite
+// (MIT OR Apache-2.0, see README attribution), plus Bangla,
+// jar, signed/private and edge cases of our own. All cookie
+// values are fake.
+
+fn test_key() -> cookie.Key fails { cookie.KeyError } {
+    let bytes = Vec.new<u8>()
+    for i in 0..64 { bytes.push(i.to_u8()) }
+    cookie.Key.from_bytes(bytes)?
+}
+
+fn some_value(c: Option<cookie.Cookie>) -> str {
+    match c {
+        .Some(cookie) => cookie.value(),
+        .None => "",
+    }
+}
+
+fn test_nonce() -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    for i in 0..12 { bytes.push((i + 7).to_u8()) }
+    bytes
+}
+
+test "build and serialize basics" {
+    assert cookie.Cookie.new("foo", "bar").to_string() == "foo=bar"
+    assert cookie.Cookie.build("foo", "bar").http_only(true).build().to_string()
+        == "foo=bar; HttpOnly"
+    assert cookie.Cookie.build("foo", "bar").max_age(10).build().to_string()
+        == "foo=bar; Max-Age=10"
+    assert cookie.Cookie.build("foo", "bar").secure(true).build().to_string()
+        == "foo=bar; Secure"
+    assert cookie.Cookie.build("foo", "bar").path("/").build().to_string()
+        == "foo=bar; Path=/"
+    assert cookie.Cookie.build("foo", "bar").domain("www.rust-lang.org").build().to_string()
+        == "foo=bar; Domain=www.rust-lang.org"
+    assert cookie.Cookie.build("foo", "bar").domain(".rust-lang.org").build().to_string()
+        == "foo=bar; Domain=rust-lang.org"
+    assert cookie.Cookie.build("foo", "bar").domain("rust-lang.org").build().to_string()
+        == "foo=bar; Domain=rust-lang.org"
+    let full = cookie.Cookie.build("session", "fake-token-123")
+        .http_only(true).secure(true).same_site(.Lax).path("/shop")
+        .domain("example.com").max_age(3600).build()
+    assert full.to_string()
+        == "session=fake-token-123; HttpOnly; SameSite=Lax; Secure; Path=/shop; Domain=example.com; Max-Age=3600"
+    assert full.stripped() == "session=fake-token-123"
+}
+
+test "same site serialization and implied secure" {
+    assert cookie.Cookie.build("foo", "bar").same_site(.Strict).build().to_string()
+        == "foo=bar; SameSite=Strict"
+    assert cookie.Cookie.build("foo", "bar").same_site(.Lax).build().to_string()
+        == "foo=bar; SameSite=Lax"
+    let c = cookie.Cookie.build("foo", "bar").same_site(.None).build()
+    assert c.to_string() == "foo=bar; SameSite=None; Secure"
+    c.set_partitioned(.Some(true))
+    assert c.to_string() == "foo=bar; SameSite=None; Partitioned; Secure"
+    c.set_same_site(.None)
+    assert c.to_string() == "foo=bar; Partitioned; Secure"
+    c.set_secure(.Some(false))
+    assert c.to_string() == "foo=bar; Partitioned; Secure"
+    c.set_secure(.None)
+    assert c.to_string() == "foo=bar; Partitioned; Secure"
+    c.set_partitioned(.None)
+    assert c.to_string() == "foo=bar"
+    let d = cookie.Cookie.build("foo", "bar").same_site(.None).secure(false).build()
+    assert d.to_string() == "foo=bar; SameSite=None"
+    d.set_secure(.Some(true))
+    assert d.to_string() == "foo=bar; SameSite=None; Secure"
+    assert cookie.SameSite.Strict.is_strict()
+    assert cookie.SameSite.Lax.is_lax()
+    assert cookie.SameSite.None.is_none()
+    assert cookie.SameSite.Lax.display() == "Lax"
+}
+
+test "expires formatting and parsing" {
+    let t: i64 = 1445412480
+    assert cookie.format_expires(t) == "Wed, 21 Oct 2015 07:28:00 GMT"
+    assert cookie.format_expires(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    let c = cookie.Cookie.build("foo", "bar").expires(.DateTime(t)).build()
+    assert c.to_string() == "foo=bar; Expires=Wed, 21 Oct 2015 07:28:00 GMT"
+    assert cookie.parse_expires("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(t)
+    assert cookie.parse_expires("21 Oct 2015 07:28:00 GMT") == .Some(t)
+    assert cookie.parse_expires("Wednesday, 21-Oct-15 07:28:00 GMT") == .Some(t)
+    assert cookie.parse_expires("Wed, 21-Oct-2015 07:28:00 GMT") == .Some(t)
+    assert cookie.parse_expires("Wed Oct 21 07:28:00 2015") == .Some(t)
+    assert cookie.parse_expires("Wed Oct  1 07:28:00 2015") is .Some(_)
+    assert cookie.parse_expires("Thu, 01-Jan-70 00:00:00 GMT") == .Some(0)
+    assert cookie.parse_expires("Fri, 01-Jan-69 00:00:00 GMT") is .Some(_)
+    assert cookie.parse_expires("not a date") is .None
+    assert cookie.parse_expires("Wed, 32 Oct 2015 07:28:00 GMT") is .None
+    assert cookie.parse_expires("Wed, 21 Foo 2015 07:28:00 GMT") is .None
+    let parsed = cookie.Cookie.parse(
+        "foo=bar; Expires=Wed, 21 Oct 2015 07:28:00 GMT")?
+    assert parsed.expires_datetime() == .Some(t)
+    assert parsed.expires() == .Some(cookie.Expiration.DateTime(t))
+    let session = cookie.Cookie.build("foo", "bar").session().build()
+    assert session.expires() == .Some(cookie.Expiration.Session)
+    assert session.expires_datetime() is .None
+    assert session.to_string() == "foo=bar"
+}
+
+test "parse basics and errors" {
+    assert (try cookie.Cookie.parse("bar")).is_err()
+    assert (try cookie.Cookie.parse("=bar")).is_err()
+    assert (try cookie.Cookie.parse(" =bar")).is_err()
+    assert (try cookie.Cookie.parse("")).is_err()
+    let missing = try cookie.Cookie.parse("bar")
+    match missing {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == cookie.ParseError.MissingPair,
+    }
+    let empty_name = try cookie.Cookie.parse("=bar")
+    match empty_name {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == cookie.ParseError.EmptyName,
+    }
+    assert cookie.Cookie.parse("foo=")?.value() == ""
+    assert cookie.Cookie.parse("foo=bar=baz")?.value() == "bar=baz"
+    assert cookie.Cookie.parse("foo = bar")?.name_value() == ("foo", "bar")
+    assert cookie.Cookie.parse(" foo=bar ")?.name_value() == ("foo", "bar")
+    assert cookie.Cookie.parse(" foo=bar ;Domain=")?.domain() is .None
+    assert cookie.Cookie.parse(" foo=bar ;Ignored")?.name_value() == ("foo", "bar")
+    assert cookie.Cookie.parse("foo=\"bar\"")?.value() == "\"bar\""
+    assert cookie.Cookie.parse("foo=\"bar\"")?.value_trimmed() == "bar"
+    assert cookie.Cookie.parse("foo=  \"bar")?.value() == "\"bar"
+    assert cookie.ParseError.MissingPair.as_str()
+        == "the cookie is missing a name/value pair"
+}
+
+test "parse attributes" {
+    let c = cookie.Cookie.parse(
+        " foo=bar ;HttpOnly; Secure; Max-Age=4; Path=/foo; Domain=www.foo.com")?
+    assert c.http_only() == .Some(true)
+    assert c.secure() == .Some(true)
+    assert c.max_age() == .Some(4)
+    assert c.path() == .Some("/foo")
+    assert c.domain() == .Some("www.foo.com")
+    assert cookie.Cookie.parse("foo=bar; httponly")?.http_only() == .Some(true)
+    assert cookie.Cookie.parse("foo=bar; HTTPONLY=whatever")?.http_only() == .Some(true)
+    assert cookie.Cookie.parse("foo=bar; Secure=aaaa")?.secure() == .Some(true)
+    assert cookie.Cookie.parse("foo=bar; sekure")?.secure() is .None
+    assert cookie.Cookie.parse("foo=bar; partitioned")?.partitioned() == .Some(true)
+    assert cookie.Cookie.parse("foo=bar; PARTITIONED")?.partitioned() == .Some(true)
+    assert cookie.Cookie.parse("foo=bar; Domain=FOO.COM")?.domain() == .Some("FOO.COM")
+    assert cookie.Cookie.parse("foo=bar; Domain=.foo.com")?.domain() == .Some("foo.com")
+    assert cookie.Cookie.parse("foo=bar; Path=")?.path() == .Some("")
+    assert cookie.Cookie.parse("foo=bar; Path=/a/b")?.path() == .Some("/a/b")
+    let round = cookie.Cookie.parse(c.to_string())?
+    assert round.eq(c)
+}
+
+test "parse max-age" {
+    assert cookie.Cookie.parse("foo=bar; Max-Age=0")?.max_age() == .Some(0)
+    assert cookie.Cookie.parse("foo=bar; Max-Age = 0 ")?.max_age() == .Some(0)
+    assert cookie.Cookie.parse("foo=bar; Max-Age=-1")?.max_age() == .Some(0)
+    assert cookie.Cookie.parse("foo=bar; Max-Age=60")?.max_age() == .Some(60)
+    assert cookie.Cookie.parse("foo=bar; Max-Age=abc")?.max_age() is .None
+    assert cookie.Cookie.parse("foo=bar; Max-Age=")?.max_age() is .None
+    assert cookie.Cookie.parse("foo=bar; Max-Age=1.5")?.max_age() is .None
+    assert cookie.Cookie.parse("foo=bar; Max-Age=99999999999999999999999")?.max_age()
+        == .Some(9223372036854775807)
+    // Invalid later value does not clear an earlier valid one.
+    assert cookie.Cookie.parse("foo=bar; Max-Age=60; Max-Age=abc")?.max_age()
+        == .Some(60)
+}
+
+test "parse same site" {
+    assert cookie.Cookie.parse("foo=bar; SameSite=Lax")?.same_site() == .Some(.Lax)
+    assert cookie.Cookie.parse("foo=bar; samesite=LAX")?.same_site() == .Some(.Lax)
+    assert cookie.Cookie.parse("foo=bar; SameSite=Strict")?.same_site() == .Some(.Strict)
+    assert cookie.Cookie.parse("foo=bar; SameSITE=STrICT")?.same_site() == .Some(.Strict)
+    assert cookie.Cookie.parse("foo=bar; SameSite=None")?.same_site() == .Some(.None)
+    assert cookie.Cookie.parse("foo=bar; SameSite=Bogus")?.same_site() is .None
+    assert cookie.Cookie.parse("foo=bar; SameSite")?.same_site() is .None
+}
+
+test "attribute injection is truncated" {
+    let c = cookie.Cookie.build("sid", "abc")
+        .path("/app; Domain=evil.example; SameSite=None")
+        .domain("example.com; Path=/; Max-Age=999999")
+        .build()
+    assert c.to_string() == "sid=abc; Path=/app; Domain=example.com"
+    let parsed = cookie.Cookie.parse(c.to_string())?
+    assert parsed.path() == .Some("/app")
+    assert parsed.domain() == .Some("example.com")
+    assert parsed.same_site() is .None
+    assert parsed.max_age() is .None
+    let crlf = cookie.Cookie.build("sid", "abc")
+        .path("/a\r\nSet-Cookie: admin=1").build()
+    assert crlf.to_string() == "sid=abc; Path=/a"
+    let tab = cookie.Cookie.new("foo", "bar")
+    tab.set_path("/a\tb")
+    assert tab.path() == .Some("/a")
+    tab.set_domain("/caf\u{e9}; Secure")
+    assert tab.domain() == .Some("/caf\u{e9}")
+}
+
+test "percent encoding" {
+    let c = cookie.Cookie.new("foo !%?=", "bar;;, a")
+    assert c.encoded() == "foo%20!%25%3F%3D=bar%3B%3B%2C%20a"
+    assert c.stripped_encoded() == "foo%20!%25%3F%3D=bar%3B%3B%2C%20a"
+    let decoded = cookie.Cookie.parse_encoded(c.encoded())?
+    assert decoded.name_value() == ("foo !%?=", "bar;;, a")
+    let d = cookie.Cookie.build("my name", "this; value%?").secure(true).build()
+    assert d.stripped() == "my name=this; value%?"
+    assert d.encoded() == "my%20name=this%3B%20value%25%3F; Secure"
+    assert cookie.percent_encode("ঢাকা") == "%E0%A6%A2%E0%A6%BE%E0%A6%95%E0%A6%BE"
+    assert cookie.percent_decode("%E0%A6%A2%E0%A6%BE%E0%A6%95%E0%A6%BE")? == "ঢাকা"
+    assert cookie.percent_decode("100% sure %zz %2")? == "100% sure %zz %2"
+    assert (try cookie.percent_decode("%FF")).is_err()
+    // Plain parse does not decode.
+    assert cookie.Cookie.parse("a=%20")?.value() == "%20"
+    assert cookie.Cookie.parse_encoded("a=%20")?.value() == " "
+}
+
+test "prefix protection in parse" {
+    // A prefix that only appears after decoding is rejected.
+    let encoded = try cookie.Cookie.parse_encoded("%5F%5FHost-session=abc")
+    match encoded {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == cookie.ParseError.EncodedPrefix,
+    }
+    // A real prefix parses fine.
+    assert cookie.Cookie.parse("__Host-session=abc; Secure; Path=/")?.name()
+        == "__Host-session"
+    // Leading space/tab is trimmed; other leading whitespace
+    // before a prefix is kept, not trimmed away.
+    assert cookie.Cookie.parse(" __Host-session=abc")?.name() == "__Host-session"
+    assert cookie.Cookie.parse("\u{a0}__Host-session=abc")?.name()
+        == "\u{a0}__Host-session"
+    // Leading control before a prefix is an error.
+    let control = try cookie.Cookie.parse("\u{b}__Host-session=abc")
+    match control {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == cookie.ParseError.InvalidControl,
+    }
+}
+
+test "split parse cookie header" {
+    assert cookie.split_parse("").len() == 0
+    assert cookie.split_parse(";;").len() == 0
+    let one = cookie.parse_header("name=value")
+    assert one.len() == 1 && one[0].name_value() == ("name", "value")
+    let two = cookie.parse_header("name=value;;other=key")
+    assert two.len() == 2 && two[1].name_value() == ("other", "key")
+    let spaced = cookie.parse_header(";a=1 ;  ; b=2 ")
+    assert spaced.len() == 2 && spaced[0].name_value() == ("a", "1")
+    let bad = cookie.split_parse(";a=1 ;  ; =v ; c=")
+    assert bad.len() == 3
+    assert bad[1].is_err()
+    let eqs = cookie.parse_header(" ;   a=1 ;  ; =v ; ;;c===  ")
+    assert eqs.len() == 2 && eqs[1].name_value() == ("c", "==")
+    let encoded = cookie.split_parse_encoded("name=val%20ue ; ; a=b%3Bc")
+    assert encoded.len() == 2
+    match encoded[0] {
+        .Ok(c) => assert c.name_value() == ("name", "val ue"),
+        .Err(_) => assert false,
+    }
+    let bangla = cookie.parse_header("lang=bn; city=ঢাকা; theme=dark")
+    assert bangla.len() == 3 && bangla[1].value() == "ঢাকা"
+}
+
+test "equality mirrors rust" {
+    let a = cookie.Cookie.build("foo", "bar").path("/Foo").domain("EXAMPLE.com").build()
+    let b = cookie.Cookie.build("foo", "bar").path("/foo").domain("example.com").build()
+    assert a.eq(b)
+    // SameSite is not compared upstream.
+    let c = cookie.Cookie.build("foo", "bar").same_site(.Strict).build()
+    let d = cookie.Cookie.build("foo", "bar").same_site(.Lax).build()
+    assert c.eq(d)
+    assert !cookie.Cookie.new("foo", "bar").eq(cookie.Cookie.new("foo", "baz"))
+    assert !cookie.Cookie.build("foo", "bar").http_only(false).build()
+        .eq(cookie.Cookie.parse("foo=bar; HttpOnly")?)
+}
+
+test "permanent and removal" {
+    let now: i64 = 1700000000
+    let c = cookie.Cookie.build("foo", "bar").permanent(now).build()
+    assert c.max_age() == .Some(365 * 20 * 86400)
+    assert c.expires_datetime() == .Some(now + 365 * 20 * 86400)
+    let r = cookie.Cookie.build("foo", "bar").removal(now).build()
+    assert r.value() == ""
+    assert r.max_age() == .Some(0)
+    assert r.expires_datetime() == .Some(now - 365 * 86400)
+    let m = cookie.Cookie.new("foo", "bar")
+    m.make_removal(now)
+    assert m.eq(r)
+}
+
+test "jar basics" {
+    let jar = cookie.CookieJar.new()
+    jar.add(cookie.Cookie.new("test", ""))
+    jar.add(cookie.Cookie.new("test2", ""))
+    jar.remove_named("test", 1700000000)
+    assert jar.get("test") is .None
+    assert jar.get("test2") is .Some(_)
+    jar.add(cookie.Cookie.new("test3", ""))
+    jar.remove_named("test2", 1700000000)
+    jar.remove_named("test3", 1700000000)
+    assert jar.get("test") is .None
+    assert jar.get("test2") is .None
+    assert jar.get("test3") is .None
+    assert jar.is_empty()
+}
+
+test "jar delta tracking" {
+    let jar = cookie.CookieJar.new()
+    jar.add_original(cookie.Cookie.new("original", "original"))
+    jar.add_original(cookie.Cookie.new("original1", "original1"))
+    jar.add(cookie.Cookie.new("test", "test"))
+    jar.add(cookie.Cookie.new("test2", "test2"))
+    jar.add(cookie.Cookie.new("test3", "test3"))
+    jar.add(cookie.Cookie.new("test4", "test4"))
+    jar.remove_named("test", 1700000000)
+    jar.remove_named("original", 1700000000)
+    assert jar.delta().len() == 4
+    assert jar.iter().len() == 4
+    let removal_seen = false
+    for c in jar.delta() {
+        if c.name() == "original" {
+            removal_seen = true
+            assert c.max_age() == .Some(0)
+            assert c.value() == ""
+        }
+    }
+    assert removal_seen
+    jar.reset_delta()
+    assert jar.delta().len() == 0
+    assert jar.get("original") is .Some(_)
+}
+
+test "jar add remove add cycles" {
+    let jar = cookie.CookieJar.new()
+    jar.add(cookie.Cookie.new("name", "val"))
+    assert jar.delta().len() == 1
+    jar.remove_named("name", 1700000000)
+    assert jar.delta().len() == 0
+    jar.add_original(cookie.Cookie.new("name", "val"))
+    assert jar.delta().len() == 0
+    jar.remove_named("name", 1700000000)
+    assert jar.delta().len() == 1
+    jar.add(cookie.Cookie.new("name", "val"))
+    assert jar.delta().len() == 1
+    assert jar.get("name") is .Some(_)
+    jar.remove_named("name", 1700000000)
+    assert jar.delta().len() == 1
+    assert jar.get("name") is .None
+    // Removal keeps attributes of the passed cookie.
+    let jar2 = cookie.CookieJar.new()
+    jar2.add_original(cookie.Cookie.new("name", "val"))
+    jar2.remove(cookie.Cookie.build("name", "").path("/").build(), 1700000000)
+    assert jar2.iter().len() == 0
+    assert jar2.delta().len() == 1
+    assert jar2.delta()[0].path() == .Some("/")
+    jar2.force_remove("name")
+    assert jar2.delta().len() == 0
+    assert jar2.get("name") is .None
+}
+
+test "jar replace original and header value" {
+    let jar = cookie.CookieJar.new()
+    jar.add_original(cookie.Cookie.new("original_a", "a"))
+    jar.add_original(cookie.Cookie.new("original_b", "b"))
+    assert jar.get("original_a") is .Some(c) && c.value() == "a"
+    jar.add(cookie.Cookie.new("original_a", "av2"))
+    assert jar.get("original_a") is .Some(c) && c.value() == "av2"
+    assert jar.header_value() == "original_a=av2; original_b=b"
+    let parsed = cookie.parse_header(jar.header_value())
+    assert parsed.len() == 2
+}
+
+test "prefix jars" {
+    let jar = cookie.CookieJar.new()
+    jar.add_prefixed(.Host, cookie.Cookie.build("session", "fake")
+        .domain("example.com").path("/shop").build())
+    let stored = jar.get("__Host-session")
+    assert stored is .Some(c) && c.secure() == .Some(true)
+        && c.path() == .Some("/") && c.domain() is .None
+    assert jar.get_prefixed(.Host, "session") is .Some(c)
+        && c.name() == "session" && c.value() == "fake"
+    jar.add_prefixed(.Secure, cookie.Cookie.new("token", "fake2"))
+    assert jar.get("__Secure-token") is .Some(c) && c.secure() == .Some(true)
+    jar.add_original_prefixed(.Host, cookie.Cookie.new("orig", "v"))
+    jar.remove_prefixed(.Host, cookie.Cookie.named("orig"), 1700000000)
+    assert jar.get_prefixed(.Host, "orig") is .None
+    assert cookie.Prefix.Host.prefix_str() == "__Host-"
+    assert cookie.Prefix.Secure.prefix_str() == "__Secure-"
+}
+
+test "key handling" {
+    let short = Vec.filled<u8>(63, 1)
+    assert (try cookie.Key.from_bytes(short)).is_err()
+    let exact = Vec.filled<u8>(64, 2)
+    let key = cookie.Key.from_bytes(exact)?
+    assert key.master().len() == 64
+    assert key.signing().len() == 32
+    assert key.encryption().len() == 32
+    let master = Vec.filled<u8>(32, 9)
+    let derived = cookie.Key.derive_from(master)?
+    assert derived.master().len() == 64
+    let derived2 = cookie.Key.derive_from(master)?
+    assert derived.master() == derived2.master()
+    assert derived.master() != key.master()
+    assert (try cookie.Key.derive_from(Vec.filled<u8>(31, 9))).is_err()
+}
+
+test "signed cookies" {
+    let key = test_key()?
+    let jar = cookie.CookieJar.new()
+    jar.add_signed(key, cookie.Cookie.new("user", "shihab-fake"))
+    let stored = jar.get("user")
+    assert stored is .Some(c) && c.value().len() == 44 + 11
+    assert jar.get_signed(key, "user") is .Some(c) && c.value() == "shihab-fake"
+    // Tampering reads as absent.
+    let stored_value = some_value(stored)
+    let tampered = cookie.Cookie.new(
+        "user", "AAAA${stored_value[4..stored_value.len()].clone()}")
+    jar.add(tampered)
+    assert jar.get_signed(key, "user") is .None
+    // Wrong key reads as absent.
+    let other = cookie.Key.from_bytes(Vec.filled<u8>(64, 3))?
+    jar.add_signed(key, cookie.Cookie.new("user", "shihab-fake"))
+    assert jar.get_signed(other, "user") is .None
+    // Unsigned / short values do not verify.
+    assert cookie.verify_cookie(key, cookie.Cookie.new("x", "short")) is .None
+    jar.add_original_signed(key, cookie.Cookie.new("orig", "v1"))
+    assert jar.get_signed(key, "orig") is .Some(c) && c.value() == "v1"
+    jar.remove_signed(key, cookie.Cookie.named("orig"), 1700000000)
+    assert jar.get_signed(key, "orig") is .None
+}
+
+test "private cookies" {
+    let key = test_key()?
+    let jar = cookie.CookieJar.new()
+    jar.add_private_with_nonce(
+        key, cookie.Cookie.new("session", "fake-secret-value"), test_nonce())?
+    let stored = jar.get("session")
+    assert stored is .Some(c) && c.value() != "fake-secret-value"
+    assert jar.get_private(key, "session") is .Some(c)
+        && c.value() == "fake-secret-value"
+    // Wrong key and swapped name both fail the seal.
+    let other = cookie.Key.from_bytes(Vec.filled<u8>(64, 4))?
+    assert jar.get_private(other, "session") is .None
+    assert cookie.decrypt_cookie(
+        key, cookie.Cookie.new("other", some_value(stored))) is .None
+    // Tampered ciphertext fails.
+    let sealed_value = some_value(stored)
+    assert cookie.decrypt_cookie(key, cookie.Cookie.new(
+        "session", "AAAA${sealed_value[4..sealed_value.len()].clone()}")) is .None
+    // Bangla value round-trips.
+    let sealed = cookie.encrypt_cookie(
+        key, cookie.Cookie.new("city", "ঢাকা"), test_nonce())?
+    assert cookie.decrypt_cookie(key, sealed) is .Some(c) && c.value() == "ঢাকা"
+    // Bad nonce length fails.
+    assert (try cookie.encrypt_cookie(
+        key, cookie.Cookie.new("x", "y"), Vec.filled<u8>(11, 0))).is_err()
+    jar.add_original_private_with_nonce(
+        key, cookie.Cookie.new("orig", "v"), test_nonce())?
+    assert jar.get_private(key, "orig") is .Some(c) && c.value() == "v"
+    jar.remove_private(key, cookie.Cookie.named("orig"), 1700000000)
+    assert jar.get_private(key, "orig") is .None
+}
+
+test "bangla and unicode values" {
+    let c = cookie.Cookie.parse("city=ঢাকা; Path=/বাংলা")?
+    assert c.value() == "ঢাকা"
+    assert c.path() == .Some("/বাংলা")
+    assert c.to_string() == "city=ঢাকা; Path=/বাংলা"
+    let built = cookie.Cookie.build("ভাষা", "বাংলা").http_only(true).build()
+    assert built.to_string() == "ভাষা=বাংলা; HttpOnly"
+    assert cookie.Cookie.parse(built.to_string())?.eq(built)
+}
+
+test "setters and unsetters" {
+    let c = cookie.Cookie.new("foo", "bar")
+    c.set_name("baz")
+    c.set_value("qux")
+    assert c.name_value() == ("baz", "qux")
+    c.set_path("/x")
+    assert c.path() == .Some("/x")
+    c.unset_path()
+    assert c.path() is .None
+    c.set_domain(".example.com")
+    assert c.domain() == .Some("example.com")
+    c.unset_domain()
+    assert c.domain() is .None
+    c.set_max_age(.Some(30))
+    assert c.max_age() == .Some(30)
+    c.set_max_age(.None)
+    assert c.max_age() is .None
+    c.set_expires(.DateTime(1445412480))
+    assert c.expires_datetime() == .Some(1445412480)
+    c.unset_expires()
+    assert c.expires() is .None
+    // Far-future expiry clamps like Rust.
+    c.set_expires(.DateTime(999999999999999))
+    assert c.expires_datetime() == .Some(cookie.MAX_EXPIRES_UNIX)
+    let b = cookie.Cookie.build("a", "b").path("/").secure(true)
+    assert b.inner().to_string() == "a=b; Secure; Path=/"
+    assert b.finish().to_string() == "a=b; Secure; Path=/"
+    assert cookie.Cookie.build_from(c).build().name() == "baz"
+}

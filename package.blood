@@ -1,0 +1,7 @@
+/// HTTP cookie parsing, building and cookie-jar management for Blood: Set-Cookie/Cookie header parsing, attributes (Secure, HttpOnly, SameSite, Partitioned, Path, Domain, Max-Age, Expires), percent-encoding, delta-tracking jar, signed and private (AES-256-GCM) jars, and __Host-/__Secure- prefix jars. Pure Blood, no capabilities.
+Package {
+    name: "cookie"
+    version: "0.1.0"
+    caps: []
+    toolchain: "0.0.26"
+}

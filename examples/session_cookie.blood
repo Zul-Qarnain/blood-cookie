@@ -1,0 +1,55 @@
+namespace cookie.examples.session_cookie
+
+/// Fake shop login flow: build a session cookie, store it in a
+/// jar, read the client's `Cookie` header back, sign a
+/// preference cookie, and log out. All data is fake; the key
+/// bytes here are a demo pattern, never a real secret.
+/// This package declares `caps: []`, so the example prints
+/// with `dbg` (no host capability needed) instead of stdio.
+/// Run: blood run cookie.examples.session_cookie.main
+pub fn main() fails { cookie.KeyError } {
+    let now: i64 = 1700000000
+
+    // Login: build the session cookie for the response.
+    let session = cookie.Cookie.build("session", "fake-session-token")
+        .http_only(true)
+        .secure(true)
+        .same_site(.Lax)
+        .path("/")
+        .max_age(3600)
+        .build()
+    dbg("Set-Cookie: ${session.to_string()}")
+
+    // A signed preference cookie the client cannot forge.
+    let key_bytes = Vec.new<u8>()
+    for i in 0..64 { key_bytes.push((i * 3 + 1).to_u8()) }
+    let key = cookie.Key.from_bytes(key_bytes)?
+    let jar = cookie.CookieJar.new()
+    jar.add(session)
+    jar.add_signed(key, cookie.Cookie.new("theme", "dark"))
+    jar.add_prefixed(.Host, cookie.Cookie.new("csrf", "fake-csrf-token"))
+    for c in jar.delta() {
+        dbg("send: ${c.to_string()}")
+    }
+
+    // Next request: parse the Cookie header the client sends.
+    let header = "session=fake-session-token; theme=dark; lang=bn; city=ঢাকা"
+    for c in cookie.parse_header(header) {
+        dbg("received ${c.name()}=${c.value()}")
+    }
+    dbg("jar header: ${jar.header_value()}")
+
+    // Verify the signed cookie round-trips, tampering does not.
+    let verified = jar.get_signed(key, "theme")
+    dbg("signed theme ok: ${verified is .Some(c) && c.value() == "dark"}")
+    jar.add(cookie.Cookie.new("theme", "forged-value"))
+    dbg("forged theme ok: ${jar.get_signed(key, "theme") is .Some(_)}")
+
+    // Logout: removal cookie for the original session.
+    let logout = cookie.CookieJar.new()
+    logout.add_original(cookie.Cookie.new("session", "fake-session-token"))
+    logout.remove_named("session", now)
+    for c in logout.delta() {
+        let _ = dbg("logout: ${c.to_string()}")
+    }
+}
